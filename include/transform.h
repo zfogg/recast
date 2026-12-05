@@ -1,7 +1,9 @@
 #pragma once
 
 #include <clang-c/Index.h>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace defer_tool {
 
@@ -11,10 +13,11 @@ std::string transform(CXTranslationUnit unit, const std::string &path, const std
 std::string transform_translation_unit_file(CXTranslationUnit unit, const std::string &path, const std::string &source,
                                             const std::string &display_path = {}, bool objc = false);
 enum class WrapperKind { defer, closure };
+using WrapperProbe = std::function<std::vector<std::string>(const std::string &)>;
 
 /** Expand one pass of supported wrappers for the selected transformation. */
 std::string expand_wrappers(CXTranslationUnit unit, const std::string &path, const std::string &source,
-                            WrapperKind kind, bool allow_other_files = false);
+                            WrapperKind kind, bool allow_other_files = false, const WrapperProbe &probe = {});
 /** Explain which cleanup actions apply at a source line. */
 std::string explain(CXTranslationUnit unit, const std::string &path, const std::string &source, unsigned line,
                     bool objc = false);

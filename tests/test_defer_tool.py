@@ -2634,9 +2634,10 @@ def test_invalid_wrapped_cleanup_reports_call_site(
 
 @pytest.mark.parametrize("source", [
     '#define WRAP(x) defer((void)0); (void)#x\nvoid f(void) { WRAP(a); }\n',
-    '#define VALUE 1\n#define STR(x) #x\n#define WRAP(x) const char *s = STR(x); defer((void)s)\nvoid f(void) { WRAP(VALUE); }\n',
     '#define WRAP(x) int a = x, b = x; defer((void)a); (void)b\nvoid f(void) { WRAP(__COUNTER__); }\n',
     '#define WRAP() int a = __COUNTER__; defer((void)a)\nvoid f(void) { WRAP(); }\n',
+    '#define TICK() __COUNTER__\n#define WRAP(x) defer((void)(x))\nvoid f(void) { WRAP(TICK()); }\n',
+    '#define VALUE (VALUE + 1)\n#define WRAP(x) defer((void)(x))\nvoid f(void) { WRAP(VALUE); }\n',
 ])
 def test_unsafe_defer_wrappers_fail_closed(
     tmp_path: Path, transform_environment: dict[str, str], source: str
@@ -2646,6 +2647,57 @@ def test_unsafe_defer_wrappers_fail_closed(
     assert "defer wrapper" in result.stderr
     assert "input.c:" in result.stderr.replace("\\", "/")
     assert not (tmp_path / "output.c").exists()
+
+
+@pytest.mark.parametrize("overlay", [False, True])
+def test_wrapper_arguments_use_clang_macro_prescan(
+    tmp_path: Path, transform_environment: dict[str, str], overlay: bool
+) -> None:
+    if not transform_environment.get("RECAST_TEST_BINARY"):
+        pytest.skip("wrapper argument prescan requires native Recast")
+    (tmp_path / "arguments.h").write_text(
+        '#include <recast/recast.h>\n'
+        '#define STRINGIFY(x) #x\n'
+        '#define SAVE(value) const char *text = STRINGIFY(value); defer(saved = text)\n'
+        '#define DECLARE(name, type, parameters, ...) closure(name, type, parameters, (), __VA_ARGS__)\n',
+        encoding="utf-8",
+    )
+    source = tmp_path / "input.c"
+    source.write_text(
+        '#include "arguments.h"\n'
+        '#include <string.h>\n'
+        '#define VALUE 7\n'
+        '#define CALCULATE(x) ((x) + 1)\n'
+        '#define NAME add_one\n'
+        '#define RESULT int\n'
+        '#define PARAMETERS (int value)\n'
+        'static const char *saved;\n'
+        'static void record(void) { SAVE(\n'
+        '    CALCULATE(VALUE)); }\n'
+        '#undef VALUE\n'
+        '#define VALUE 41\n'
+        'int main(void) {\n'
+        '  DECLARE(NAME, RESULT, PARAMETERS, { return value + VALUE; });\n'
+        '  record();\n'
+        '  return add_one(1) != 42 || strcmp(saved, "((7) + 1)") != 0;\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    output = tmp_path / "output.c"
+    overlay_args = ["--header-overlay", str(tmp_path / "overlay.json")] if overlay else []
+    flags = ["-std=gnu17", "-I", str(ROOT / "include"), "-w", "-Werror"]
+    result = subprocess.run(
+        [*tool_command(transform_environment), *overlay_args, str(source), str(output), "--", *flags],
+        capture_output=True, text=True, env=transform_environment, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    executable = tmp_path / ("program.exe" if sys.platform == "win32" else "program")
+    compiled = subprocess.run(
+        [str(CLANG), *flags, str(output), "-o", str(executable)],
+        capture_output=True, text=True, env=transform_environment, check=False,
+    )
+    assert compiled.returncode == 0, compiled.stderr
+    assert subprocess.run([str(executable)], check=False).returncode == 0
 
 
 def test_multiline_defer_wrapper_preserves_lines(
