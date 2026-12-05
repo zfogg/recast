@@ -23,7 +23,7 @@ static std::string transform_source(std::string source) {
   for (unsigned pass = 0; pass < 64; ++pass) {
     CXUnsavedFile file = {"memory.c", source.c_str(), static_cast<unsigned long>(source.size())};
     defer_tool::TranslationUnit unit(index.get(), "memory.c", args, &file, 1);
-    auto expanded = defer_tool::expand_defer_wrappers(unit.get(), "memory.c", source);
+    auto expanded = defer_tool::expand_wrappers(unit.get(), "memory.c", source, defer_tool::WrapperKind::defer);
     if (expanded == source)
       return defer_tool::transform(unit.get(), "memory.c", source);
     source = std::move(expanded);
