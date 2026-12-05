@@ -575,18 +575,65 @@ void write_if_changed(const fs::path &path, const std::string &contents) {
     throw std::runtime_error("cannot replace output: " + error.message());
 }
 
+static std::vector<std::string> probe_wrapper_arguments(CXIndex index, const std::string &source_name,
+                                                        const std::vector<const char *> &arguments,
+                                                        std::vector<CXUnsavedFile> files) {
+  auto probe_arguments = arguments;
+  std::erase_if(probe_arguments, [](const char *argument) { return std::string_view(argument) == "-w"; });
+  probe_arguments.insert(probe_arguments.end(), {
+      "-ferror-limit=0", "-Wno-fatal-errors",
+      "-D__recast_stringify_argument_impl(...)=#__VA_ARGS__",
+      "-D__recast_stringify_argument(...)=__recast_stringify_argument_impl(__VA_ARGS__)",
+      "-D__recast_argument_pragma_impl(...)=_Pragma(#__VA_ARGS__)",
+      "-D__recast_argument_pragma(...)=__recast_argument_pragma_impl(__VA_ARGS__)",
+      "-D__recast_report_macro_argument(id,...)=__recast_argument_pragma(clang diagnostic push) "
+      "__recast_argument_pragma(clang diagnostic warning \"-W#pragma-messages\") "
+      "__recast_argument_pragma(message(id __recast_stringify_argument(__VA_ARGS__))) "
+      "__recast_argument_pragma(clang diagnostic pop)",
+  });
+  // Ask Clang to stringify the prescanned argument at the original invocation
+  // site. Ignore scratch-AST errors such as calls to unlowered closures.
+  TranslationUnit unit(index, source_name, probe_arguments, files.data(), static_cast<unsigned>(files.size()), false);
+  std::vector<std::string> messages;
+  for (unsigned i = 0; i < clang_getNumDiagnostics(unit.get()); ++i) {
+    auto diagnostic = clang_getDiagnostic(unit.get(), i);
+    auto text = consume_string(clang_getDiagnosticSpelling(diagnostic));
+    clang_disposeDiagnostic(diagnostic);
+    if (text.starts_with("__recast_macro_argument_"))
+      messages.push_back(std::move(text));
+  }
+  return messages;
+}
+
 static std::unique_ptr<TranslationUnit> parse_wrapped(CXIndex index, const std::string &source_name,
                                                       const std::vector<const char *> &arguments, std::string &content,
-                                                      bool preamble = false) {
+                                                      bool preamble = false, bool closures_pending = false) {
+  const WrapperProbe probe = [&](const std::string &scratch) {
+    return probe_wrapper_arguments(index, source_name, arguments,
+                                   {{source_name.c_str(), scratch.data(), static_cast<unsigned long>(scratch.size())}});
+  };
   for (unsigned pass = 0; pass < 64; ++pass) {
     CXUnsavedFile unsaved{source_name.c_str(), content.data(), static_cast<unsigned long>(content.size())};
     auto unit = std::make_unique<TranslationUnit>(index, source_name, arguments, &unsaved, 1, true, preamble);
-    auto expanded = expand_defer_wrappers(unit->get(), source_name, content);
+    if (closures_pending) {
+      auto expanded = expand_wrappers(unit->get(), source_name, content, WrapperKind::closure, false, probe);
+      if (expanded != content) {
+        content = std::move(expanded);
+        continue;
+      }
+      closures_pending = false;
+      auto lowered = transform_closures(content);
+      if (lowered != content) {
+        content = std::move(lowered);
+        continue;
+      }
+    }
+    auto expanded = expand_wrappers(unit->get(), source_name, content, WrapperKind::defer, false, probe);
     if (expanded == content)
       return unit;
     content = std::move(expanded);
   }
-  throw std::runtime_error("defer wrapper expansion exceeded the recursion limit");
+  throw std::runtime_error("Recast wrapper expansion exceeded the recursion limit");
 }
 
 static std::string header_overlay_hash(const std::string &name, const std::string &text) {
@@ -687,12 +734,40 @@ static FileDependencies transform_with_header_overlay(ClangIndex &index, const f
   }
   std::unique_ptr<TranslationUnit> unit;
   bool stable = false;
+  bool closures_pending = options.enable_closures;
   for (unsigned pass = 0; pass < 64; ++pass) {
     std::vector<CXUnsavedFile> unsaved;
     for (const auto &[name, text] : contents)
       unsaved.push_back({name.c_str(), text.data(), static_cast<unsigned long>(text.size())});
     unit = std::make_unique<TranslationUnit>(index.get(), source_name, arguments, unsaved.data(),
                                              static_cast<unsigned>(unsaved.size()));
+    const auto expand_file = [&](const std::string &name, const std::string &text, WrapperKind kind) {
+      const WrapperProbe probe = [&](const std::string &scratch) {
+        auto files = unsaved;
+        for (auto &file : files)
+          if (name == file.Filename) {
+            file.Contents = scratch.data();
+            file.Length = static_cast<unsigned long>(scratch.size());
+            break;
+          }
+        return probe_wrapper_arguments(index.get(), source_name, arguments, std::move(files));
+      };
+      return expand_wrappers(unit->get(), name, text, kind, kind == WrapperKind::defer, probe);
+    };
+    if (closures_pending) {
+      auto &text = contents.at(source_name);
+      auto expanded = expand_file(source_name, text, WrapperKind::closure);
+      if (expanded != text) {
+        text = std::move(expanded);
+        continue;
+      }
+      closures_pending = false;
+      auto lowered = transform_closures(text);
+      if (lowered != text) {
+        text = std::move(lowered);
+        continue;
+      }
+    }
     std::set<std::string> marker_files;
     std::function<void(CXCursor)> collect = [&](CXCursor cursor) {
       if (clang_getCursorKind(cursor) == CXCursor_CallExpr &&
@@ -739,7 +814,7 @@ static FileDependencies transform_with_header_overlay(ClangIndex &index, const f
     if (changed)
       continue;
     for (auto &[name, text] : contents) {
-      auto expanded = expand_defer_wrappers(unit->get(), name, text, true);
+      auto expanded = expand_file(name, text, WrapperKind::defer);
       if (expanded != text) {
         text = std::move(expanded);
         changed = true;
@@ -849,8 +924,6 @@ TransformResult transform_content(ClangIndex &index, const fs::path &source_path
   const bool objc = is_objc_source(source, arguments);
   if (objc)
     require_objc_exceptions(arguments);
-  if (options.enable_closures)
-    content = transform_closures(content);
   arguments.push_back("-DRECAST_DEFER_PARSING=1");
   arguments.push_back("-DRECAST_CLOSURE_PARSING=1");
   std::vector<const char *> raw;
@@ -858,6 +931,8 @@ TransformResult transform_content(ClangIndex &index, const fs::path &source_path
     raw.push_back(arg.c_str());
   const auto source_name = source.u8string();
   if (is_cpp_source(source, arguments)) {
+    if (options.enable_closures)
+      content = transform_closures(content);
     CXUnsavedFile unsaved{source_name.c_str(), content.data(), static_cast<unsigned long>(content.size())};
     TranslationUnit unit(index.get(), source_name, raw, &unsaved, 1, false);
     const auto diagnostics = unit.errors();
@@ -887,7 +962,7 @@ TransformResult transform_content(ClangIndex &index, const fs::path &source_path
       content = directive + content;
     return {std::move(dependencies), std::move(content)};
   }
-  auto unit = parse_wrapped(index.get(), source_name, raw, content, options.preamble);
+  auto unit = parse_wrapped(index.get(), source_name, raw, content, options.preamble, options.enable_closures);
   auto transformed = options.enable_defer ? transform(unit->get(), source.u8string(), content, objc) : content;
   FileDependencies dependencies{output, {source.u8string()}};
   clang_getInclusions(

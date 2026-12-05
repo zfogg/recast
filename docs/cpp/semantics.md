@@ -35,9 +35,13 @@ and loop bodies and place switch-case cleanup inside a braced block. Inline
 assembly in a function with defer, computed goto, jumping into a protected
 block, and backward jumps that may register the same cleanup repeatedly are
 rejected. Cleanup may not contain another defer, return, goto, break, continue,
-or `__COUNTER__`. Wrapping macros are supported where their expansion is
-unambiguous; token pasting, stringification, and other opaque macro forms are
-rejected.
+or `__COUNTER__`. Native Recast uses the same wrapper expansion for `defer`
+and `closure`. Wrapper calls can span multiple lines. If an argument uses
+`__LINE__`, store it in a local value before passing it to a multiline call.
+Clang pre-expands ordinary argument macros at the invocation site. Recursive
+argument macros, macros that use `__COUNTER__` or pragmas, and arguments that
+mix ordinary macros with Recast markers are rejected. Token pasting,
+stringification, and other opaque constructs are rejected in wrapper definitions.
 
 The CMake integration uses the compilation database and transforms files in
 parallel batches. It keeps generated sources in the build directory, retains

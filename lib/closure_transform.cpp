@@ -1,4 +1,5 @@
 #include "closure_transform.h"
+#include "text.h"
 
 #include <cctype>
 #include <map>
@@ -80,6 +81,21 @@ std::string trim(std::string value) {
   const auto first = value.find_first_not_of(" \t\r\n");
   const auto last = value.find_last_not_of(" \t\r\n");
   return first == std::string::npos ? std::string{} : value.substr(first, last - first + 1);
+}
+
+bool in_directive(std::string_view source, std::size_t position) {
+  auto line = source.rfind('\n', position);
+  while (line != source.npos) {
+    auto end = line;
+    if (end > 0 && source[end - 1] == '\r')
+      --end;
+    if (end == 0 || source[end - 1] != '\\')
+      break;
+    line = end > 1 ? source.rfind('\n', end - 2) : source.npos;
+  }
+  const auto start = line == source.npos ? 0 : line + 1;
+  const auto first = source.find_first_not_of(" \t", start);
+  return first < position && source[first] == '#';
 }
 
 std::string identifier_from_capture(std::string value, bool &reference) {
@@ -196,10 +212,9 @@ std::string transform_closures(const std::string &source) {
       cursor = marker + (namespaced ? 14 : 7);
       continue;
     }
-    const auto line_start = source.rfind('\n', marker);
-    if (source.substr(line_start == std::string::npos ? 0 : line_start + 1,
-                      marker - (line_start == std::string::npos ? 0 : line_start + 1)).find("#define") != std::string::npos) {
-      cursor = marker + 7;
+    if ((marker && is_identifier_byte(static_cast<unsigned char>(source[marker - 1]))) ||
+        in_directive(source, marker)) {
+      cursor = invocation + 1;
       continue;
     }
     auto open = invocation;
@@ -216,6 +231,8 @@ std::string transform_closures(const std::string &source) {
     const auto body_close = matching(args[4], body_open, '{', '}');
     Closure closure{};
     closure.name = trim(args[0]);
+    if (closure.name.empty())
+      throw std::runtime_error("Recast closure requires a name");
     closure.result = trim(args[1]);
     closure.parameters = args[2].substr(params_open + 1, params_close - params_open - 1);
     closure.begin = marker;
@@ -257,12 +274,17 @@ std::string transform_closures(const std::string &source) {
       names.emplace(capture.name, capture.reference ? "(*" + storage + ")" : storage);
     }
     const auto body = replace_captures(closure.body, names);
-    const std::string call = closure.name + "(";
     std::size_t pos = 0;
-    while ((pos = output.find(call, pos)) != std::string::npos) {
+    while ((pos = output.find(closure.name, pos)) != std::string::npos) {
+      const auto after_name = pos + closure.name.size();
+      const auto open = output.find_first_not_of(" \t\r\n", after_name);
+      if ((pos && is_identifier_byte(static_cast<unsigned char>(output[pos - 1]))) ||
+          open == std::string::npos || output[open] != '(' || in_directive(output, pos)) {
+        pos = after_name;
+        continue;
+      }
       if (brace_depth_before(output, pos) == 0)
         throw std::runtime_error("Recast closure calls are supported only inside function bodies");
-      const auto open = output.find('(', pos + closure.name.size());
       const auto close = matching(output, open, '(', ')');
       auto call_parts = comma_parts(std::string_view(output).substr(open + 1, close - open - 1));
       // A closure call is an expression, so keep the compound statement
