@@ -2733,8 +2733,6 @@ def test_multiline_defer_wrapper_preserves_lines(
 def test_multiline_closure_wrappers_share_defer_expansion(
     tmp_path: Path, transform_environment: dict[str, str], overlay: bool
 ) -> None:
-    if not transform_environment.get("RECAST_TEST_BINARY"):
-        pytest.skip("closure transformation requires native Recast")
     (tmp_path / "wrappers.h").write_text(
         '#include <recast/recast.h>\n'
         '#define RECORD(value) defer(total += (value))\n'
@@ -2773,6 +2771,53 @@ def test_multiline_closure_wrappers_share_defer_expansion(
     )
     assert compiled.returncode == 0, compiled.stderr
     assert subprocess.run([str(executable)], check=False).returncode == 0
+
+
+def test_python_closure_cmake_batch(tmp_path: Path, compiler_environment: dict[str, str]) -> None:
+    (tmp_path / "helper.h").write_text(
+        '#include <recast/closure.h>\n'
+        '#define ADD_CLOSURE(...) closure(__VA_ARGS__)\n'
+        'static inline int calculate(int offset) {\n'
+        '  int total = 0;\n'
+        '#if 0\n'
+        '  closure(inactive, int, invalid);\n'
+        '#endif\n'
+        '  ADD_CLOSURE(add, int, (int x), (copy(offset), ref(total)), { total += x + offset; return total; });\n'
+        '  offset = 999;\n'
+        '  int first = add(2);\n'
+        '  return first + add(3);\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "main.c").write_text(
+        '#include "helper.h"\nint main(void) { return calculate(10) != 37; }\n', encoding="utf-8",
+    )
+    (tmp_path / "CMakeLists.txt").write_text(
+        'cmake_minimum_required(VERSION 3.25)\n'
+        'project(test_closures LANGUAGES C)\n'
+        'set(CMAKE_EXPORT_COMPILE_COMMANDS ON)\n'
+        f'include("{(ROOT / "Recast.cmake").as_posix()}")\n'
+        'add_executable(program main.c)\n'
+        f'target_include_directories(program PRIVATE "{(ROOT / "include").as_posix()}")\n'
+        'recast_targets(program)\n',
+        encoding="utf-8",
+    )
+    build = tmp_path / "build"
+    result = subprocess.run(
+        ["cmake", "-G", "Ninja", "-S", str(tmp_path), "-B", str(build),
+         f"-DCMAKE_C_COMPILER={CLANG}", "-DRECAST_BACKEND=PYTHON",
+         f"-DRECAST_PYTHON_COMMAND={sys.executable}", f"-DRECAST_TOOL_ROOT={ROOT}",
+         f"-DRECAST_LIBCLANG_PATH={compiler_environment['LIBCLANG_LIBRARY_FILE']}",
+         "-DRECAST_SOURCE_DIRS=.", "-DRECAST_TRANSFORMS=closures"],
+        capture_output=True, text=True, env=compiler_environment, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    result = subprocess.run(
+        ["cmake", "--build", str(build)], capture_output=True, text=True, env=compiler_environment, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    program = build / ("program.exe" if sys.platform == "win32" else "program")
+    assert subprocess.run([str(program)], check=False).returncode == 0
 
 
 def test_token_pasted_hidden_defer_fails_closed(
@@ -2938,7 +2983,7 @@ def test_unsupported_control_flow_fails_closed(
     result = transform(tmp_path, transform_environment, source)
     assert result.returncode != 0
     assert not (tmp_path / "output.c").exists()
-    assert "recast-tool:" in result.stderr
+    assert "recast:" in result.stderr
 
 
 def test_untransformed_defer_fails_compilation(
@@ -3177,7 +3222,7 @@ def test_cmake_discovers_defer_and_tracks_headers(
     executable = build / "src" / ("recast-probe.exe" if sys.platform == "win32" else "recast-probe")
     run(str(executable))
     assert second_object.stat().st_mtime_ns == second_mtime
-    generated_main = build / "recast_transformed" / "recast-probe" / "src" / "main.c.defer" / "main.c"
+    generated_main = build / "recast_transformed" / "recast-probe" / "src" / "main.c.recast" / "main.c"
     assert generated_main.is_file()
     main_objects = list(build.rglob("*main.c.obj")) + list(build.rglob("*main.c.o"))
     assert len(main_objects) == 1
@@ -3192,7 +3237,7 @@ def test_cmake_discovers_defer_and_tracks_headers(
     assert second_object.stat().st_mtime_ns == second_mtime
     assert main_object.stat().st_mtime_ns > main_mtime
     if backend != "PYTHON":
-        assert "recast-tool: transformed 1 of " in output
+        assert "recast: transformed 1 of " in output
     run(str(executable))
     output = run(cmake, "--build", str(build))
     assert "Re-running CMake" not in output
@@ -3203,7 +3248,7 @@ def test_cmake_discovers_defer_and_tracks_headers(
         time.sleep(1.1)
         database.write_text(database.read_text(encoding="utf-8") + "\n", encoding="utf-8")
         output = run(cmake, "--build", str(build))
-        assert "recast-tool: transformed 0 of " in output
+        assert "recast: transformed 0 of " in output
         assert second_object.stat().st_mtime_ns == second_mtime
     time.sleep(1.1)
     main.write_text("int main(void) { return 0; }\n", encoding="utf-8")
@@ -3227,10 +3272,10 @@ def test_cmake_discovers_defer_and_tracks_headers(
     output = run(cmake, "--build", str(build))
     assert output.count("Transforming defer source batch") == 1
     assert (
-        build / "recast_transformed" / "recast-probe" / "src" / "second.c.defer" / "second.c"
+        build / "recast_transformed" / "recast-probe" / "src" / "second.c.recast" / "second.c"
     ).is_file()
-    assert (build / "recast_transformed" / "recast-probe" / "src" / "late.c.defer" / "late.c").is_file()
-    generated = build / "recast_transformed" / "recast-probe" / "src" / "main.c.defer" / "main.c"
+    assert (build / "recast_transformed" / "recast-probe" / "src" / "late.c.recast" / "late.c").is_file()
+    generated = build / "recast_transformed" / "recast-probe" / "src" / "main.c.recast" / "main.c"
     assert generated.is_file()
     assert "defer\n (n = VALUE)" in main.read_text(encoding="utf-8")
     assert "defer\n (n = VALUE)" not in generated.read_text(encoding="utf-8")
@@ -3241,7 +3286,7 @@ def test_cmake_discovers_defer_and_tracks_headers(
     )
     run(str(executable))
     other_generated = (
-        build / "recast_transformed" / "recast-probe" / "src" / "second.c.defer" / "second.c"
+        build / "recast_transformed" / "recast-probe" / "src" / "second.c.recast" / "second.c"
     )
     objects = list(
         (build / "src" / "CMakeFiles" / "recast-probe.dir").rglob(
@@ -3277,7 +3322,7 @@ def test_cmake_discovers_defer_and_tracks_headers(
     main.write_text(original_main + "\nvoid invalid(void) { defer(return); }\n", encoding="utf-8")
     failed = subprocess.run([cmake, "--build", str(build)], capture_output=True, text=True, env=compiler_environment, check=False)
     assert failed.returncode != 0
-    assert "recast-tool:" in failed.stdout + failed.stderr
+    assert "recast:" in failed.stdout + failed.stderr
     main.write_text(original_main, encoding="utf-8")
     run(cmake, "--build", str(build))
     run(str(executable))

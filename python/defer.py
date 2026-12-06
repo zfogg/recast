@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 import functools
 import hashlib
 import importlib.metadata
@@ -25,16 +24,20 @@ from clang import cindex
 cindex.Config.set_compatibility_check(False)
 
 from analysis import (
+    TRANSFORMS,
     Transformer,
     TransformError,
-    expand_defer_wrappers,
     generated_diagnostic,
     is_cpp_source,
     is_objc_source,
+    macro_definitions,
+    macro_reaches_defer,
     parse_wrapped,
+    prepare_source,
     require_objc_exceptions,
     transform_input,
 )
+from closures import CLOSURE_MARKERS
 from manifest import Manifest, ManifestError
 
 
@@ -280,7 +283,7 @@ def write_bytes_if_changed(path: Path, contents: bytes) -> None:
 
 def transform_with_header_overlay(
     index: cindex.Index, source: Path, output: Path, overlay: Path, arguments: list[str],
-    protected_paths: list[Path], objc: bool = False,
+    protected_paths: list[Path], objc: bool = False, transforms: frozenset[str] = TRANSFORMS,
 ) -> tuple[cindex.TranslationUnit, bytes]:
     contents = {source: source.read_bytes()}
     header_aliases: dict[Path, set[Path]] = {}
@@ -318,9 +321,16 @@ def transform_with_header_overlay(
             options=cindex.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD,
         )
         marker_files: set[Path] = set()
+        closure_macros = macro_definitions(list(tu.cursor.get_children())) if "closures" in transforms else {}
+        closure_memo: dict[str, bool] = {}
         for cursor in tu.cursor.walk_preorder():
-            if (cursor.kind == cindex.CursorKind.CALL_EXPR and cursor.spelling == "__defer_marker"
-                and cursor.location.file is not None):
+            is_defer = ("defer" in transforms and cursor.kind == cindex.CursorKind.CALL_EXPR
+                        and cursor.spelling == "__defer_marker")
+            is_closure = (
+                "closures" in transforms and cursor.kind == cindex.CursorKind.MACRO_INSTANTIATION
+                and macro_reaches_defer(cursor.spelling, closure_macros, closure_memo, set(), CLOSURE_MARKERS)[0]
+            )
+            if (is_defer or is_closure) and cursor.location.file is not None:
                 logical = Path(os.path.abspath(cursor.location.file.name))
                 canonical = logical.resolve()
                 key = source if canonical == source.resolve() else canonical
@@ -347,7 +357,7 @@ def transform_with_header_overlay(
         if changed:
             continue
         for path, text in contents.items():
-            expanded = expand_defer_wrappers(tu, path, text, allow_other_files=True)
+            expanded = prepare_source(tu, path, text, transforms, allow_other_files=True)
             if expanded != text:
                 contents[path] = expanded
                 changed = True
@@ -361,8 +371,9 @@ def transform_with_header_overlay(
     if any(paths_alias(output, path) for path in dependencies):
         raise TransformError("output must not overwrite an included file")
     transformed = {
-        path: Transformer(path, text, tu, allow_other_files=True,
-                          display_path=str(source) if path == source else header_display_paths[path], objc=objc).transform()
+        path: (Transformer(path, text, tu, allow_other_files=True,
+                           display_path=str(source) if path == source else header_display_paths[path], objc=objc).transform()
+               if "defer" in transforms else text)
         for path, text in contents.items()
     }
     validation = index.parse(str(source), args=arguments, unsaved_files=[(str(path), text) for path, text in transformed.items()])
@@ -401,10 +412,13 @@ def check_libclang_version() -> None:
         raise TransformError(f"LLVM 19 or newer libclang required, found {version}")
 
 
-def validate_transforms(value: str) -> None:
-    transforms = value.replace(" ", "").split(",")
-    if transforms != ["all"] and any(transform not in {"defer"} for transform in transforms):
-        raise TransformError("the Python backend supports only the defer transformation")
+def selected_transforms(value: str) -> frozenset[str]:
+    transforms = frozenset(value.replace(" ", "").split(","))
+    if transforms == {"all"}:
+        return TRANSFORMS
+    if not transforms <= TRANSFORMS:
+        raise TransformError("--transforms expects all, defer, or closures")
+    return transforms
 
 
 def batch_main() -> int:
@@ -425,7 +439,6 @@ def batch_main() -> int:
         default=os.environ.get("RECAST_HEADER_OVERLAYS", "OFF").upper() in {"1", "ON", "TRUE"},
     )
     args = parser.parse_args()
-    validate_transforms(args.transforms)
     if args.libclang:
         cindex.Config.set_library_file(str(args.libclang.resolve()))
     manifest = args.batch.resolve()
@@ -438,6 +451,7 @@ def batch_main() -> int:
     dependencies: list[str] = []
     primary = ""
     try:
+        selected_transforms(args.transforms)
         records = Manifest.parse(manifest.read_text(encoding="utf-8"), compilation_database=database is not None).records
         sources = [record.source for record in records]
         outputs = [record.output for record in records]
@@ -464,6 +478,7 @@ def batch_main() -> int:
             part = Path(str(Path(output).parent) + ".depfile")
             sys.argv = [
                 original_argv[0],
+                "--transforms", args.transforms,
                 *(["--compilation-database", str(database)] if database else []),
                 *(["--depfile", str(part)] if depfile else []),
                 *(["--header-overlay", str(overlay_paths[index])] if args.header_overlays else []),
@@ -485,7 +500,7 @@ def batch_main() -> int:
             depfile.write_text(primary + ": " + " ".join(dependencies) + "\n", encoding="utf-8")
         return 0
     except (TransformError, ManifestError, OSError) as exc:
-        print(f"defer-tool: {exc}", file=sys.stderr)
+        print(f"recast: {exc}", file=sys.stderr)
         return 1
     finally:
         sys.argv = original_argv
@@ -497,7 +512,7 @@ def main(protected_paths: list[Path] | None = None) -> int:
         config = Path(__file__).resolve().parent.parent / "Recast.cmake"
         if not config.is_file():
             try:
-                package = importlib.metadata.distribution("defer-tool")
+                package = importlib.metadata.distribution("recast")
                 entry = next(
                     item for item in package.files or ()
                     if item.as_posix().endswith("share/recast/Recast.cmake")
@@ -505,7 +520,7 @@ def main(protected_paths: list[Path] | None = None) -> int:
                 config = Path(str(package.locate_file(entry)))
             except (importlib.metadata.PackageNotFoundError, StopIteration):
                 config = Path(sys.prefix) / "share" / "recast" / "Recast.cmake"
-        parser = argparse.ArgumentParser(prog="defer-tool cmake-config")
+        parser = argparse.ArgumentParser(prog="python -m defer cmake-config")
         parser.add_argument("--write-file", type=Path)
         options = parser.parse_args(sys.argv[2:])
         try:
@@ -515,7 +530,7 @@ def main(protected_paths: list[Path] | None = None) -> int:
             else:
                 sys.stdout.write(contents)
         except OSError as error:
-            print(f"defer-tool: {error}", file=sys.stderr)
+            print(f"recast: {error}", file=sys.stderr)
             return 1
         return 0
     parser = argparse.ArgumentParser(
@@ -545,13 +560,13 @@ def main(protected_paths: list[Path] | None = None) -> int:
         trailing_args = argv[separator + 1 :]
         argv = argv[:separator]
     args = parser.parse_args(argv)
-    validate_transforms(args.transforms)
     if args.libclang:
         cindex.Config.set_library_file(str(args.libclang.resolve()))
     clang_args = [*args.clang_args, *trailing_args]
     if clang_args[:1] == ["--"]:
         clang_args = clang_args[1:]
     try:
+        transforms = selected_transforms(args.transforms)
         dash_stream = args.source == Path("-") and args.output == Path("-")
         automatic_stream = (not sys.stdin.isatty() and args.source is None and args.output is None
                             and not args.explain and not args.show_transformed)
@@ -578,7 +593,7 @@ def main(protected_paths: list[Path] | None = None) -> int:
             check_libclang_version()
             source = sys.stdin.buffer.read()
             _, output = transform_input(cindex.Index.create(), path, source,
-                                        [*clang_args, "-DRECAST_DEFER_PARSING=1"], objc)
+                                        [*clang_args, "-DRECAST_DEFER_PARSING=1"], objc, transforms)
             sys.stdout.buffer.write(output)
             sys.stdout.buffer.flush()
             return 0
@@ -600,7 +615,7 @@ def main(protected_paths: list[Path] | None = None) -> int:
             source = source_path.read_bytes()
             clang_args.append("-DRECAST_DEFER_PARSING=1")
             index = cindex.Index.create()
-            tu, source = parse_wrapped(index, source_path, clang_args, source)
+            tu, source = parse_wrapped(index, source_path, clang_args, source, transforms)
             transformer = Transformer(source_path, source, tu, objc=objc)
             inspection = transformer.show_transformed(int(line)) if args.show_transformed else transformer.explain(int(line))
             transformed = Transformer(source_path, source, tu, objc=objc).transform()
@@ -654,9 +669,9 @@ def main(protected_paths: list[Path] | None = None) -> int:
             if is_cpp_source(args.source, clang_args):
                 raise TransformError("C++ uses native scope guards and does not require a header overlay")
             tu, output = transform_with_header_overlay(index, args.source, args.output, args.header_overlay,
-                                                       clang_args, protected_paths or [], objc)
+                                                       clang_args, protected_paths or [], objc, transforms)
         else:
-            tu, output = transform_input(index, args.source, source, clang_args, objc)
+            tu, output = transform_input(index, args.source, source, clang_args, objc, transforms)
         includes = {str(args.source)}
         includes.update(str(inc.include) for inc in tu.get_includes() if inc.include is not None)
         if any(paths_alias(args.output, Path(path)) for path in includes):
@@ -697,7 +712,7 @@ def main(protected_paths: list[Path] | None = None) -> int:
         cindex.CompilationDatabaseError,
         OSError,
     ) as exc:
-        print(f"defer-tool: {exc}", file=sys.stderr)
+        print(f"recast: {exc}", file=sys.stderr)
         return 1
     return 0
 

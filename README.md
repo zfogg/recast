@@ -137,8 +137,8 @@ The module also accepts these CMake variables:
 | Variable | Purpose |
 | --- | --- |
 | `RECAST_SOURCE_ROOT` | Root of sources to transform; defaults to `CMAKE_SOURCE_DIR`. |
-| `RECAST_SOURCE_DIRS` | Semicolon-separated directories relative to the source root; defaults to `.`. |
-| `RECAST_BACKEND` | `NATIVE` (default) or `PYTHON`. |
+| `RECAST_SOURCE_DIRS` | Semicolon-separated directories relative to the source root; defaults to `include;lib;src;tests`. |
+| `RECAST_BACKEND` | `NATIVE` (default) or `PYTHON`. Both support C closure lowering and scoped cleanup. |
 | `RECAST_NATIVE_BINARY` | Path to the host executable; otherwise it is found on `PATH`. |
 | `RECAST_HEADER_OVERLAYS` | `AUTO` (default), `ON`, or `OFF`. |
 | `RECAST_SHARED_CACHE` | Directory for the native shared transformation cache. |

@@ -1,11 +1,11 @@
-# Python defer tool
+# Python Recast backend
 
 [GitHub](https://github.com/zfogg/recast) · [Documentation](https://zfogg.github.io/recast/) · [Python API](https://zfogg.github.io/recast/python/) · [C++ and C API](https://zfogg.github.io/recast/cpp/)
 
-The Python implementation transforms C and Objective-C cleanup statements using
-libclang. It supports the same single-file and batch interfaces as the native
-`recast`, and is useful for development, inspection, and comparing the two
-implementations. C++ sources use native scope guards.
+The Python implementation uses libclang to transform C and Objective-C cleanup
+statements and lower C closures. Closure calls are expanded in local scope,
+with `copy(name)` and `ref(name)` captures. Use one final return statement
+for a value-returning body. C++ sources use native scope guards.
 
 ## Run the tool
 
@@ -28,6 +28,11 @@ Use `--batch manifest.txt` with per-file arguments or a compilation database to
 transform multiple files in one process. Run `uv run --frozen python -m defer --help` for the
 complete interface. The project-level README describes CMake integration and
 installation.
+
+CMake selects this backend with `RECAST_BACKEND=PYTHON`. Use
+`--transforms closures` to lower only closures or `--transforms defer` to
+transform only cleanup. The default enables both passes and lowers closures
+before transforming cleanup inside their bodies.
 
 ## Development
 

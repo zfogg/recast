@@ -9,6 +9,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from clang import cindex
+from closures import CLOSURE_MARKERS, ClosureError, lower_closures
+
+TRANSFORMS = frozenset({"defer", "closures"})
 
 
 class TransformError(Exception):
@@ -57,20 +60,29 @@ def macro_reaches_defer(name: str, definitions: dict[str, list[cindex.Cursor]], 
     return result, cyclic
 
 
-def expand_defer_wrappers(tu: cindex.TranslationUnit, path: Path, source: bytes,
-                          allow_other_files: bool = False) -> bytes:
-    markers = {"defer", "defer_named", "defer_cancel", "defer", "defer_named", "defer_cancel"}
-    if tu.cursor is None:
-        raise TransformError("Clang returned no translation unit cursor")
-    nodes = list(tu.cursor.get_children())
+def macro_definitions(nodes: list[cindex.Cursor]) -> dict[str, list[cindex.Cursor]]:
     definitions: dict[str, list[cindex.Cursor]] = {}
     for node in nodes:
         if node.kind == cindex.CursorKind.MACRO_DEFINITION:
             definitions.setdefault(node.spelling, []).append(node)
+    return definitions
+
+
+def expand_defer_wrappers(tu: cindex.TranslationUnit, path: Path, source: bytes,
+                          allow_other_files: bool = False,
+                          transforms: frozenset[str] = TRANSFORMS) -> bytes:
+    markers = {"defer", "defer_named", "defer_cancel"} if "defer" in transforms else set()
+    if "closures" in transforms:
+        markers.update(CLOSURE_MARKERS)
+    if tu.cursor is None:
+        raise TransformError("Clang returned no translation unit cursor")
+    nodes = list(tu.cursor.get_children())
+    definitions = macro_definitions(nodes)
     memo: dict[str, bool] = {}
     visiting: set[str] = set()
 
     edits: list[tuple[int, int, bytes]] = []
+    closure_memo: dict[str, bool] = {}
     for node in nodes:
         if (node.kind != cindex.CursorKind.MACRO_INSTANTIATION or node.spelling in markers
             or not node.location.file):
@@ -122,7 +134,10 @@ def expand_defer_wrappers(tu: cindex.TranslationUnit, path: Path, source: bytes,
         if any(token.spelling in ("#", "##", "__VA_OPT__", "_Pragma", "__COUNTER__") for token in parts[body:]):
             raise wrapper_error("defer wrapper uses unsupported stringification, token pasting, __VA_OPT__, _Pragma, or __COUNTER__")
         first, last = node.extent.start.offset, node.extent.end.offset
-        if b"\n" in source[first:last]:
+        is_closure_wrapper = "closures" in transforms and macro_reaches_defer(
+            node.spelling, definitions, closure_memo, set(), CLOSURE_MARKERS
+        )[0]
+        if b"\n" in source[first:last] and not is_closure_wrapper:
             raise wrapper_error("multiline defer wrapper invocations are unsupported")
         arguments_list: list[bytes] = []
         if function:
@@ -151,6 +166,7 @@ def expand_defer_wrappers(tu: cindex.TranslationUnit, path: Path, source: bytes,
         replacements = dict(zip(parameters, arguments_list, strict=True))
         expanded = b" ".join(replacements.get(token.spelling, token.spelling.encode("utf-8"))
                               for token in parts[body:] if token.kind != cindex.TokenKind.COMMENT)
+        expanded += b"\n" * (source[first:last].count(b"\n") - expanded.count(b"\n"))
         edits.append((first, last, expanded))
     if not edits:
         return source
@@ -166,11 +182,23 @@ def expand_defer_wrappers(tu: cindex.TranslationUnit, path: Path, source: bytes,
     return source
 
 
-def parse_wrapped(index: cindex.Index, path: Path, arguments: list[str], source: bytes) -> tuple[cindex.TranslationUnit, bytes]:
+def prepare_source(tu: cindex.TranslationUnit, path: Path, source: bytes,
+                   transforms: frozenset[str], allow_other_files: bool = False) -> bytes:
+    expanded = expand_defer_wrappers(tu, path, source, allow_other_files, transforms)
+    if expanded != source or "closures" not in transforms:
+        return expanded
+    try:
+        return lower_closures(path, source, tu)
+    except ClosureError as error:
+        raise TransformError(f"{path}: {error}") from error
+
+
+def parse_wrapped(index: cindex.Index, path: Path, arguments: list[str], source: bytes,
+                  transforms: frozenset[str] = TRANSFORMS) -> tuple[cindex.TranslationUnit, bytes]:
     for _ in range(64):
         tu = index.parse(str(path), args=arguments, unsaved_files=[(str(path), source)],
                          options=cindex.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD)
-        expanded = expand_defer_wrappers(tu, path, source)
+        expanded = prepare_source(tu, path, source, transforms)
         if expanded == source:
             return tu, source
         source = expanded
@@ -292,7 +320,6 @@ class Transformer:
         pending = list(found)
         visited: set[str] = set()
         forbidden = {"return", "goto", "break", "continue",
-                     "defer", "defer_named", "defer_cancel",
                      "defer", "defer_named", "defer_cancel"}
         while pending:
             name = pending.pop()
@@ -588,7 +615,6 @@ class Transformer:
         if not action:
             raise TransformError(f"empty defer at byte {start}")
         forbidden = {"return", "goto", "break", "continue",
-                     "defer", "defer_named", "defer_cancel",
                      "defer", "defer_named", "defer_cancel"}
         action_tokens = tokens[1 if name in ("defer", "defer") else argument + 2:]
         for token in action_tokens:
@@ -901,10 +927,8 @@ def require_objc_exceptions(arguments: list[str]) -> None:
 
 
 def transform_input(index: cindex.Index, path: Path, source: bytes, arguments: list[str],
-                    objc: bool) -> tuple[cindex.TranslationUnit, bytes]:
+                    objc: bool, transforms: frozenset[str] = TRANSFORMS) -> tuple[cindex.TranslationUnit, bytes]:
     """Analyze and validate a single source supplied as bytes."""
-    if any(marker in source for marker in (b"closure", b"bind")):
-        raise TransformError("the Python backend does not support Recast closures; use the native backend")
     if is_cpp_source(path, arguments):
         tu = index.parse(str(path), args=arguments, unsaved_files=[(str(path), source)])
         errors = [generated_diagnostic(item) for item in tu.diagnostics if item.severity >= cindex.Diagnostic.Error]
@@ -914,8 +938,8 @@ def transform_input(index: cindex.Index, path: Path, source: bytes, arguments: l
         directive = f'\n#line 1 "{escaped}"\n'.encode()
         output = source[:3] + directive + source[3:] if source.startswith(b"\xef\xbb\xbf") else directive + source
         return tu, output
-    tu, source = parse_wrapped(index, path, arguments, source)
-    output = Transformer(path, source, tu, objc=objc).transform()
+    tu, source = parse_wrapped(index, path, arguments, source, transforms)
+    output = Transformer(path, source, tu, objc=objc).transform() if "defer" in transforms else source
     validation = index.parse(str(path), args=arguments, unsaved_files=[(str(path), output)],
                              options=cindex.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD)
     errors = [generated_diagnostic(item) for item in validation.diagnostics if item.severity >= cindex.Diagnostic.Error]

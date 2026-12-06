@@ -65,6 +65,7 @@ def main() -> int:
     DEPENDS {sources} {cmake_literal(manifest.as_posix())}
         "${{RECAST_TOOL_ROOT}}/python/defer.py"
         "${{RECAST_TOOL_ROOT}}/python/analysis.py"
+        "${{RECAST_TOOL_ROOT}}/python/closures.py"
         "${{RECAST_TOOL_ROOT}}/python/manifest.py"
         "${{RECAST_TOOL_ROOT}}/pyproject.toml"
         "${{RECAST_TOOL_ROOT}}/uv.lock"
