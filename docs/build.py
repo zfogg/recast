@@ -59,7 +59,7 @@ def main() -> None:
             text = re.sub(r'<nav id="language-nav".*?</nav>', "", text, flags=re.DOTALL)
             text = re.sub(r'<link rel="stylesheet" href="[^"]*site\.css">', "", text)
             prefix = "../" * len(page.relative_to(output).parent.parts)
-            links = f'<a href="{prefix}index.html">defer docs</a>' + "".join(
+            links = f'<a href="{prefix}index.html">Recast docs</a>' + "".join(
                 f'<a href="{prefix}{key}/"' + (' aria-current="page"' if key == language else "") + f'>{label}</a>'
                 for key, label in LANGUAGES.items()
             )
@@ -81,7 +81,7 @@ def main() -> None:
         raise RuntimeError("native API directives were not rendered")
     if "C++ SDK" not in (output / "cpp/index.html").read_text(encoding="utf-8"):
         raise RuntimeError("C++ landing page did not render its README")
-    if "Python defer tool" not in landing.read_text(encoding="utf-8"):
+    if "Python Recast backend" not in landing.read_text(encoding="utf-8"):
         raise RuntimeError("Python landing page did not render its README")
 
 
