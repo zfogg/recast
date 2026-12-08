@@ -8,7 +8,14 @@ option(RECAST_BUILD_DOCS "Build Recast documentation targets" ON)
 include(GNUInstallDirs)
 include(CTest)
 include(CMakePackageConfigHelpers)
+include(FetchContent)
 include(cmake/LLVMDevelopment.cmake)
+
+FetchContent_Declare(recast_cmake_utils
+  GIT_REPOSITORY https://github.com/zfogg/cmake-utils.git
+  GIT_TAG 8b395af3979a49fa1ae86c68cf507d17515c115f)
+FetchContent_MakeAvailable(recast_cmake_utils)
+include("${recast_cmake_utils_SOURCE_DIR}/CxxApi.cmake")
 
 recast_find_llvm_development()
 
@@ -45,39 +52,48 @@ set(_core
   lib/transform.cpp
 )
 
-add_library(recast-objects OBJECT ${_core})
-target_compile_features(recast-objects PUBLIC cxx_std_23)
-target_include_directories(recast-objects PUBLIC include)
-if(USE_MUSL AND ALPINE_LIBCXX_INCLUDE_DIR)
-  target_include_directories(recast-objects SYSTEM PRIVATE "${ALPINE_LIBCXX_INCLUDE_DIR}")
-endif()
-
-if(MSVC)
-  target_compile_options(recast-objects PRIVATE /Zc:char8_t-)
-elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  # GCC 15 exposes filesystem UTF-8 paths as char8_t in C++23, while the
-  # libclang/LLVM APIs consumed by Recast still take narrow strings.
-  target_compile_options(recast-objects PRIVATE -fno-char8_t)
-endif()
-
-set_target_properties(recast-objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
-recast_configure_llvm_host_tool(recast-objects)
-target_link_libraries(recast-objects PUBLIC recast-llvm-support recast-libclang)
-
-foreach(_kind STATIC SHARED)
-  string(TOLOWER ${_kind} _suffix)
-  add_library(recast-${_suffix} ${_kind} $<TARGET_OBJECTS:recast-objects>)
-  set_target_properties(recast-${_suffix} PROPERTIES OUTPUT_NAME "recast-${_suffix}" WINDOWS_EXPORT_ALL_SYMBOLS ON)
-  if(_kind STREQUAL "SHARED" AND WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    # The public ABI is explicitly marked in api.h. Do not scan LLVM's MSVC
-    # import libraries, which makes MinGW treat their CRT directives as Recast
-    # exports.
-    set_property(TARGET recast-${_suffix} PROPERTY WINDOWS_EXPORT_ALL_SYMBOLS OFF)
-    target_compile_definitions(recast-objects PRIVATE RECAST_BUILD_SHARED)
+function(recast_add_objects target)
+  add_library(${target} OBJECT ${_core})
+  target_compile_features(${target} PUBLIC cxx_std_23)
+  target_include_directories(${target} PUBLIC include)
+  if(USE_MUSL AND ALPINE_LIBCXX_INCLUDE_DIR)
+    target_include_directories(${target} SYSTEM PRIVATE "${ALPINE_LIBCXX_INCLUDE_DIR}")
   endif()
-  target_include_directories(recast-${_suffix} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
-  target_link_libraries(recast-${_suffix} PUBLIC recast-llvm-support recast-libclang ${CMAKE_DL_LIBS})
+
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /Zc:char8_t-)
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # GCC 15 exposes filesystem UTF-8 paths as char8_t in C++23, while the
+    # libclang/LLVM APIs consumed by Recast still take narrow strings.
+    target_compile_options(${target} PRIVATE -fno-char8_t)
+  endif()
+
+  set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  cmake_utils_set_explicit_api(${target})
+  recast_configure_llvm_host_tool(${target})
+  target_link_libraries(${target} PUBLIC recast-llvm-support recast-libclang)
+endfunction()
+
+recast_add_objects(recast-objects)
+set(recast_shared_objects recast-objects)
+if(WIN32)
+  # Keep DLL export directives out of the static archive.
+  recast_add_objects(recast-dll-objects)
+  target_compile_definitions(recast-dll-objects PRIVATE RECAST_BUILD_SHARED)
+  set(recast_shared_objects recast-dll-objects)
+endif()
+
+add_library(recast-static STATIC $<TARGET_OBJECTS:recast-objects>)
+add_library(recast-shared SHARED $<TARGET_OBJECTS:${recast_shared_objects}>)
+cmake_utils_set_explicit_api(recast-shared)
+
+foreach(target recast-static recast-shared)
+  target_include_directories(${target} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+  target_link_libraries(${target} PUBLIC recast-llvm-support recast-libclang ${CMAKE_DL_LIBS})
 endforeach()
+
+cmake_utils_assert_exports(recast-exports TARGET recast-shared CONFIGURATIONS Release
+  REQUIRED defer_transform_source defer_free_buffer)
 
 add_executable(recast
   src/main.cpp
@@ -116,7 +132,6 @@ if(WIN32 AND NOT RECAST_STATIC_LIBCLANG)
 endif()
 
 if(BUILD_TESTING)
-  include(FetchContent)
   FetchContent_Declare(Catch2
     GIT_REPOSITORY https://github.com/catchorg/Catch2.git
     GIT_TAG v3.16.1
@@ -139,6 +154,7 @@ if(BUILD_TESTING)
   target_compile_definitions(recast-api-shared-test PRIVATE "RECAST_TEST_INCLUDE=\"${CMAKE_CURRENT_SOURCE_DIR}/include\"")
   recast_configure_llvm_host_tool(recast-api-shared-test)
   target_link_libraries(recast-api-shared-test PRIVATE recast-shared Catch2::Catch2)
+  add_dependencies(recast-api-shared-test recast-exports)
   if(APPLE AND NOT RECAST_STATIC_LIBCLANG)
     set_property(TARGET recast-api-shared-test APPEND PROPERTY BUILD_RPATH "$<TARGET_FILE_DIR:recast-libclang>")
   endif()

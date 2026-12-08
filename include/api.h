@@ -2,11 +2,7 @@
 
 #include <stddef.h>
 
-#if defined(_WIN32) && defined(RECAST_BUILD_SHARED)
-#define RECAST_API __declspec(dllexport)
-#else
-#define RECAST_API
-#endif
+#include "recast/export.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -43,8 +39,8 @@ namespace defer_tool {
  * include directory. Throws std::runtime_error if parsing or transformation
  * fails. The input is never written to disk.
  */
-std::string transform_source(const std::string &filename, const std::string &source,
-                             const std::vector<std::string> &clang_arguments = {});
+RECAST_API std::string transform_source(const std::string &filename, const std::string &source,
+                                        const std::vector<std::string> &clang_arguments = {});
 
 } // namespace defer_tool
 #endif

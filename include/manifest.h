@@ -1,5 +1,7 @@
 #pragma once
 
+#include "recast/export.h"
+
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -14,7 +16,7 @@ struct ManifestRecord {
 
 class Manifest {
 public:
-  static Manifest parse(std::string_view text, bool compilation_database);
+  static RECAST_API Manifest parse(std::string_view text, bool compilation_database);
   const std::vector<ManifestRecord> &records() const { return records_; }
 
 private:
