@@ -398,7 +398,8 @@ std::vector<std::string> compile_arguments(const fs::path &database, const fs::p
     result.push_back(value);
     ++i;
   }
-  const bool clang_driver = compiler_name == "clang" || compiler_name == "clang++" ||
+  const bool clang_driver = compiler_name == "clang" || compiler_name == "clang.exe" || compiler_name == "clang++" ||
+                            compiler_name == "clang++.exe" ||
                             compiler_name.rfind("clang-", 0) == 0 || compiler_name.rfind("clang++-", 0) == 0;
   if (clang_driver && !gcc_driver && !msvc_driver &&
       std::none_of(result.begin(), result.end(), [](const auto &arg) { return arg.rfind("-resource-dir", 0) == 0; })) {
