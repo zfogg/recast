@@ -1,8 +1,14 @@
 #include "closure_transform.h"
+#include "clang_support.h"
+#include "clang_tokens.h"
 #include "text.h"
 
+#include <algorithm>
 #include <cctype>
+#include <filesystem>
+#include <functional>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -25,6 +31,7 @@ struct Closure {
   std::size_t begin;
   std::size_t end;
   unsigned id;
+  bool used_as_value = false;
 };
 
 std::size_t matching(std::string_view source, std::size_t open, char left, char right) {
@@ -169,8 +176,21 @@ std::string replace_captures(std::string_view body, const std::map<std::string, 
       const auto begin = i++;
       while (i < body.size() && (std::isalnum(static_cast<unsigned char>(body[i])) || body[i] == '_')) ++i;
       const std::string name(body.substr(begin, i - begin));
-      if (const auto found = replacements.find(name); found != replacements.end()) result += found->second;
-      else result += name;
+      bool is_member = false;
+      std::size_t prev = begin;
+      while (prev > 0 && std::isspace(static_cast<unsigned char>(body[prev - 1]))) --prev;
+      if (prev > 0 && body[prev - 1] == '.') {
+        is_member = true;
+      } else if (prev >= 2 && body[prev - 2] == '-' && body[prev - 1] == '>') {
+        is_member = true;
+      }
+      if (!is_member) {
+        if (const auto found = replacements.find(name); found != replacements.end()) {
+          result += found->second;
+          continue;
+        }
+      }
+      result += name;
     } else {
       result += body[i++];
     }
@@ -197,9 +217,200 @@ unsigned brace_depth_before(std::string_view source, std::size_t end) {
   return depth;
 }
 
+// Check whether `closure.name` is referenced anywhere after `closure.end` as a
+// value (i.e. NOT immediately followed by `(`) outside strings/comments/directives.
+bool is_used_as_function_pointer(std::string_view source, const Closure &closure,
+                                 const std::vector<Closure> &all_closures) {
+  bool line_comment = false, block_comment = false, string = false;
+  char quote = 0;
+  for (std::size_t i = 0; i < source.size();) {
+    const char c = source[i];
+    const char next = i + 1 < source.size() ? source[i + 1] : 0;
+    if (line_comment) { if (c == '\n') line_comment = false; ++i; continue; }
+    if (block_comment) { if (c == '*' && next == '/') { block_comment = false; i += 2; } else ++i; continue; }
+    if (string) { if (c == '\\' && i + 1 < source.size()) i += 2; else { if (c == quote) string = false; ++i; } continue; }
+    if (c == '/' && next == '/') { line_comment = true; i += 2; continue; }
+    if (c == '/' && next == '*') { block_comment = true; i += 2; continue; }
+    if (c == '"' || c == '\'') { string = true; quote = c; ++i; continue; }
+    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+      const auto begin = i++;
+      while (i < source.size() && (std::isalnum(static_cast<unsigned char>(source[i])) || source[i] == '_')) ++i;
+      if (begin < closure.end) continue;
+      if (source.substr(begin, i - begin) != closure.name) continue;
+      if (in_directive(source, begin)) continue;
+      // Skip if inside another closure's declaration header
+      bool inside_decl = false;
+      for (const auto &other : all_closures) {
+        if (begin >= other.begin && begin < other.end) { inside_decl = true; break; }
+      }
+      if (inside_decl) continue;
+      // Skip struct member access `.name` or `->name`
+      std::size_t prev = begin;
+      while (prev > 0 && std::isspace(static_cast<unsigned char>(source[prev - 1]))) --prev;
+      if ((prev > 0 && source[prev - 1] == '.') ||
+          (prev >= 2 && source[prev - 2] == '-' && source[prev - 1] == '>')) {
+        continue;
+      }
+      std::size_t after = i;
+      while (after < source.size() && std::isspace(static_cast<unsigned char>(source[after]))) ++after;
+      if (after >= source.size() || source[after] != '(') {
+        return true;
+      }
+      continue;
+    }
+    ++i;
+  }
+  return false;
+}
+
+std::string normalize_path_key(const std::string &path) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  auto p = fs::weakly_canonical(fs::absolute(fs::path(path), ec), ec).generic_u8string();
+  if (ec || p.empty()) p = path;
+#ifdef _WIN32
+  std::transform(p.begin(), p.end(), p.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+#endif
+  return p;
+}
+
+bool cursor_in_path(CXCursor cursor, const std::string &target_key, const std::string &raw_path) {
+  CXFile file = nullptr;
+  clang_getExpansionLocation(clang_getCursorLocation(cursor), &file, nullptr, nullptr, nullptr);
+  if (!file) return false;
+  const auto fname = consume_string(clang_getFileName(file));
+  if (fname == raw_path) return true;
+  return normalize_path_key(fname) == target_key;
+}
+
+std::pair<unsigned, unsigned> cursor_offsets(CXCursor cursor) {
+  const auto extent = clang_getCursorExtent(cursor);
+  unsigned start = 0, end = 0;
+  clang_getExpansionLocation(clang_getRangeStart(extent), nullptr, nullptr, nullptr, &start);
+  clang_getExpansionLocation(clang_getRangeEnd(extent), nullptr, nullptr, nullptr, &end);
+  return {start, end};
+}
+
+std::string format_capture_field(CXType type, const std::string &name, bool reference) {
+  if (type.kind == CXType_ConstantArray) {
+    const auto elem = clang_getArrayElementType(type);
+    const auto count = clang_getArraySize(type);
+    const auto elem_spelling = consume_string(clang_getTypeSpelling(elem));
+    if (reference) {
+      return elem_spelling + " (*" + name + ")[" + std::to_string(count) + "];";
+    }
+    throw std::runtime_error("Recast callback closure cannot copy() array '" + name + "'; use ref(" + name + ")");
+  }
+  const auto spelling = consume_string(clang_getTypeSpelling(type));
+  if (spelling.empty()) {
+    throw std::runtime_error("Recast could not determine type for callback closure capture '" + name + "'");
+  }
+  if (reference) {
+    return spelling + " *" + name + ";";
+  }
+  return spelling + " " + name + ";";
+}
+
+struct FunctionInfo {
+  CXCursor cursor;
+  unsigned begin = 0;
+  unsigned end = 0;
+  bool found = false;
+};
+
+FunctionInfo find_enclosing_function(CXTranslationUnit unit, const std::string &path, std::size_t offset) {
+  FunctionInfo info{};
+  const auto target_key = normalize_path_key(path);
+  for (auto cursor : children(clang_getTranslationUnitCursor(unit))) {
+    if (clang_getCursorKind(cursor) != CXCursor_FunctionDecl) continue;
+    if (!clang_isCursorDefinition(cursor)) continue;
+    if (!cursor_in_path(cursor, target_key, path)) continue;
+    const auto [start, end] = cursor_offsets(cursor);
+    if (start <= offset && offset < end) {
+      info.cursor = cursor;
+      info.begin = start;
+      info.end = end;
+      info.found = true;
+      return info;
+    }
+  }
+  return info;
+}
+
+std::map<std::string, CXType> collect_visible_vars(CXTranslationUnit unit, CXCursor func_cursor,
+                                                   const std::string &path, std::size_t before_offset) {
+  std::map<std::string, CXType> vars;
+  const auto target_key = normalize_path_key(path);
+  for (auto cursor : children(clang_getTranslationUnitCursor(unit))) {
+    if (clang_getCursorKind(cursor) != CXCursor_VarDecl) continue;
+    const auto [start, end] = cursor_offsets(cursor);
+    if (cursor_in_path(cursor, target_key, path) && start >= before_offset) continue;
+    const auto name = consume_string(clang_getCursorSpelling(cursor));
+    if (!name.empty()) vars[name] = clang_getCursorType(cursor);
+  }
+  std::function<void(CXCursor)> walk = [&](CXCursor node) {
+    for (auto child : children(node)) {
+      const auto kind = clang_getCursorKind(child);
+      if (kind == CXCursor_ParmDecl || kind == CXCursor_VarDecl) {
+        const auto [start, end] = cursor_offsets(child);
+        if (start < before_offset) {
+          const auto name = consume_string(clang_getCursorSpelling(child));
+          if (!name.empty()) vars[name] = clang_getCursorType(child);
+        }
+      }
+      walk(child);
+    }
+  };
+  walk(func_cursor);
+  return vars;
+}
+
+// Replace every identifier reference to `target` (both calls and value uses)
+// outside strings, comments, directives, and struct member accesses.
+std::string replace_identifier(std::string_view source, const std::string &target, const std::string &replacement) {
+  std::string out;
+  out.reserve(source.size());
+  bool line_comment = false, block_comment = false, string = false;
+  char quote = 0;
+  for (std::size_t i = 0; i < source.size();) {
+    const char c = source[i];
+    const char next = i + 1 < source.size() ? source[i + 1] : 0;
+    if (line_comment) { out += c; if (c == '\n') line_comment = false; ++i; continue; }
+    if (block_comment) { out += c; if (c == '*' && next == '/') { out += next; i += 2; block_comment = false; } else ++i; continue; }
+    if (string) { out += c; ++i; if (c == '\\' && i < source.size()) { out += source[i++]; continue; } if (c == quote) string = false; continue; }
+    if (c == '/' && next == '/') { out += "//"; i += 2; line_comment = true; continue; }
+    if (c == '/' && next == '*') { out += "/*"; i += 2; block_comment = true; continue; }
+    if (c == '"' || c == '\'') { out += c; ++i; string = true; quote = c; continue; }
+    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+      const auto begin = i++;
+      while (i < source.size() && (std::isalnum(static_cast<unsigned char>(source[i])) || source[i] == '_')) ++i;
+      const auto ident = source.substr(begin, i - begin);
+      bool is_member = false;
+      std::size_t prev = begin;
+      while (prev > 0 && std::isspace(static_cast<unsigned char>(source[prev - 1]))) --prev;
+      if ((prev > 0 && source[prev - 1] == '.') ||
+          (prev >= 2 && source[prev - 2] == '-' && source[prev - 1] == '>')) {
+        is_member = true;
+      }
+      if (!is_member && ident == target && !in_directive(source, begin)) {
+        out += replacement;
+      } else {
+        out.append(ident);
+      }
+      continue;
+    }
+    out += source[i++];
+  }
+  return out;
+}
+
 } // namespace
 
 std::string transform_closures(const std::string &source) {
+  return transform_closures(nullptr, {}, source);
+}
+
+std::string transform_closures(CXTranslationUnit unit, const std::string &path, const std::string &source) {
   std::vector<Closure> closures;
   for (std::size_t cursor = 0;;) {
     auto marker = source.find("closure", cursor);
@@ -249,25 +460,121 @@ std::string transform_closures(const std::string &source) {
     closures.push_back(std::move(closure));
     cursor = close + 1;
   }
+
   if (closures.empty()) return source;
-  // Materialize captures where the closure is declared.  This keeps copy()
-  // captures independent of later writes and makes ref() captures point at
-  // the original object.  Clang-cl accepts __typeof__ in MS compatibility
-  // mode, while the generated call itself remains a normal C expression.
-  std::string output = source;
-  for (auto it = closures.rbegin(); it != closures.rend(); ++it) {
+
+  for (auto &c : closures) {
+    c.used_as_value = is_used_as_function_pointer(source, c, closures);
+  }
+
+  struct Edit {
+    std::size_t begin;
+    std::size_t end;
+    std::string text;
+  };
+  std::vector<Edit> edits;
+
+  // 1. Lower closures used as function pointers (hoisted static function +
+  //    optional _Thread_local capture environment).
+  const bool has_defer_include = source.find("recast/defer.h") != std::string::npos ||
+                                 source.find("recast/recast.h") != std::string::npos;
+  for (auto &c : closures) {
+    if (!c.used_as_value) continue;
+    if (!unit) {
+      throw std::runtime_error("Recast function-pointer closures require Clang type analysis");
+    }
+    const auto func = find_enclosing_function(unit, path, c.begin);
+    if (!func.found) {
+      throw std::runtime_error("Recast closure calls are supported only inside function bodies");
+    }
+
+    const std::string fn_name = "__recast_fn_" + c.name + "_" + std::to_string(c.id);
+    const std::string trimmed_params = trim(c.parameters);
+    const std::string param_list = trimmed_params.empty() ? "void" : trimmed_params;
+
+    std::string hoisted;
+    std::string local_setup;
+
+    if (c.captures.empty()) {
+      hoisted = "static " + c.result + " " + fn_name + "(" + param_list + ") {\n" + c.body + "\n}\n";
+      local_setup = "(void)0";
+    } else {
+      const auto vars = collect_visible_vars(unit, func.cursor, path, c.begin);
+      const std::string env_type = "__recast_env_" + c.name + "_" + std::to_string(c.id);
+      const std::string env_inst = "__recast_env_inst_" + c.name + "_" + std::to_string(c.id);
+      const std::string tls_name = "__recast_tls_" + c.name + "_" + std::to_string(c.id);
+      const std::string prev_name = "__recast_prev_" + c.name + "_" + std::to_string(c.id);
+
+      hoisted = "typedef struct " + env_type + " {\n";
+      std::string init_list;
+      std::map<std::string, std::string> capture_map;
+      for (std::size_t i = 0; i < c.captures.size(); ++i) {
+        const auto &cap = c.captures[i];
+        const auto found = vars.find(cap.name);
+        if (found == vars.end()) {
+          throw std::runtime_error("Recast closure capture '" + cap.name + "' was not found in scope");
+        }
+        hoisted += "  " + format_capture_field(found->second, cap.name, cap.reference) + "\n";
+        if (i) init_list += ", ";
+        init_list += cap.reference ? ("&" + cap.name) : cap.name;
+        capture_map.emplace(cap.name, cap.reference ? ("(*__recast_env->" + cap.name + ")")
+                                                    : ("(__recast_env->" + cap.name + ")"));
+      }
+      hoisted += "} " + env_type + ";\n";
+      hoisted += "static _Thread_local " + env_type + " *" + tls_name + ";\n";
+      hoisted += "static " + c.result + " " + fn_name + "(" + param_list + ") {\n";
+      hoisted += "  " + env_type + " *__recast_env = " + tls_name + ";\n";
+      hoisted += "  (void)__recast_env;\n";
+      hoisted += replace_captures(c.body, capture_map) + "\n}\n";
+
+      local_setup = env_type + " " + env_inst + " = { " + init_list + " };\n";
+      if (has_defer_include) {
+        local_setup += env_type + " *" + prev_name + " = " + tls_name + ";\n";
+        local_setup += tls_name + " = &" + env_inst + ";\n";
+        local_setup += "defer(" + tls_name + " = " + prev_name + ")";
+      } else {
+        local_setup += tls_name + " = &" + env_inst;
+      }
+    }
+
+    edits.push_back({func.begin, func.begin, hoisted});
+    edits.push_back({c.begin, c.end, local_setup});
+  }
+
+  // 2. Lower direct-only closures at declaration sites.
+  for (const auto &c : closures) {
+    if (c.used_as_value) continue;
     std::string declarations;
-    for (const auto &capture : it->captures) {
-      const auto storage = "__recast_" + it->name + "_" + capture.name;
+    for (const auto &capture : c.captures) {
+      const auto storage = "__recast_" + c.name + "_" + capture.name;
       if (capture.reference) {
         declarations += "__typeof__(&" + capture.name + ") " + storage + " = &" + capture.name + ";\n";
       } else {
         declarations += "__typeof__(" + capture.name + ") " + storage + " = " + capture.name + ";\n";
       }
     }
-    output.replace(it->begin, it->end - it->begin, declarations);
+    edits.push_back({c.begin, c.end, declarations});
   }
+
+  std::stable_sort(edits.begin(), edits.end(), [](const Edit &a, const Edit &b) {
+    if (a.begin != b.begin) return a.begin > b.begin;
+    return a.end > b.end;
+  });
+
+  std::string output = source;
+  for (const auto &e : edits) {
+    output.replace(e.begin, e.end - e.begin, e.text);
+  }
+
+  // 3. Rewrite references to function-pointer closures (both calls and value uses),
+  //    and inline direct-only closure calls.
   for (const auto &closure : closures) {
+    if (closure.used_as_value) {
+      const std::string fn_name = "__recast_fn_" + closure.name + "_" + std::to_string(closure.id);
+      output = replace_identifier(output, closure.name, fn_name);
+      continue;
+    }
+
     std::map<std::string, std::string> names;
     for (const auto &capture : closure.captures) {
       const auto storage = "__recast_" + closure.name + "_" + capture.name;
@@ -287,10 +594,6 @@ std::string transform_closures(const std::string &source) {
         throw std::runtime_error("Recast closure calls are supported only inside function bodies");
       const auto close = matching(output, open, '(', ')');
       auto call_parts = comma_parts(std::string_view(output).substr(open + 1, close - open - 1));
-      // A closure call is an expression, so keep the compound statement
-      // wrapped as a GNU C statement expression.  The previous bare block
-      // produced `return { ... } + value`, which libclang rejects before the
-      // transformed source can be validated.
       std::string expression = "({ ";
       if (!closure.parameters.empty() && closure.parameters != "void") {
         const auto declarations = comma_parts(closure.parameters);
@@ -316,7 +619,7 @@ std::string transform_closures(const std::string &source) {
         const auto semicolon = lowered_body.find(';', return_pos);
         if (semicolon == std::string::npos)
           throw std::runtime_error("Recast closure return must end with a semicolon");
-        auto value = trim(lowered_body.substr(return_pos + 6, semicolon - return_pos - 6));
+        auto value = trim(lowered_body.substr(return_pos + 6, semicolon - return_pos - 1));
         if (value.empty())
           lowered_body.replace(return_pos, semicolon - return_pos + 1, "(void)0;");
         else {

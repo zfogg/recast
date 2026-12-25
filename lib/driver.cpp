@@ -623,7 +623,7 @@ static std::unique_ptr<TranslationUnit> parse_wrapped(CXIndex index, const std::
         continue;
       }
       closures_pending = false;
-      auto lowered = transform_closures(content);
+      auto lowered = transform_closures(unit->get(), source_name, content);
       if (lowered != content) {
         content = std::move(lowered);
         continue;
@@ -763,7 +763,7 @@ static FileDependencies transform_with_header_overlay(ClangIndex &index, const f
         continue;
       }
       closures_pending = false;
-      auto lowered = transform_closures(text);
+      auto lowered = transform_closures(unit->get(), source_name, text);
       if (lowered != text) {
         text = std::move(lowered);
         continue;

@@ -132,6 +132,9 @@ if(WIN32 AND NOT RECAST_STATIC_LIBCLANG)
 endif()
 
 if(BUILD_TESTING)
+  if(WIN32 AND NOT CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  endif()
   FetchContent_Declare(Catch2
     GIT_REPOSITORY https://github.com/catchorg/Catch2.git
     GIT_TAG v3.16.1
@@ -163,6 +166,25 @@ if(BUILD_TESTING)
       "$<TARGET_FILE:recast-libclang>" "$<TARGET_FILE_DIR:recast-api-shared-test>")
   endif()
   add_test(NAME recast-api-shared COMMAND recast-api-shared-test)
+
+  get_filename_component(_recast_compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+  find_program(_recast_test_clang NAMES clang clang.exe HINTS "${_recast_compiler_dir}")
+  add_executable(recast-closure-test tests/closure_test.cpp)
+  target_compile_features(recast-closure-test PRIVATE cxx_std_23)
+  target_compile_definitions(recast-closure-test PRIVATE
+    "RECAST_TEST_INCLUDE=\"${CMAKE_CURRENT_SOURCE_DIR}/include\""
+    "RECAST_TEST_CLANG=\"${_recast_test_clang}\""
+    "RECAST_TEST_BUILD_DIR=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+  recast_configure_llvm_host_tool(recast-closure-test)
+  target_link_libraries(recast-closure-test PRIVATE recast-static Catch2::Catch2WithMain)
+  if(APPLE AND NOT RECAST_STATIC_LIBCLANG)
+    set_property(TARGET recast-closure-test APPEND PROPERTY BUILD_RPATH "$<TARGET_FILE_DIR:recast-libclang>")
+  endif()
+  if(WIN32 AND NOT RECAST_STATIC_LIBCLANG)
+    add_custom_command(TARGET recast-closure-test POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "$<TARGET_FILE:recast-libclang>" "$<TARGET_FILE_DIR:recast-closure-test>")
+  endif()
+  add_test(NAME recast-closure COMMAND recast-closure-test)
 endif()
 
 install(TARGETS recast recast-static recast-shared
