@@ -140,6 +140,57 @@ int main(void) {
   REQUIRE(compile_and_run_c("callback_nocap", transformed) == 0);
 }
 
+TEST_CASE("closure() callback supports reentrancy with closure-only header and no user defer()", "[closure][callback]") {
+  const std::string source = R"(
+#include "recast/closure.h"
+
+static int run_cb(int (*cb)(int), int v) {
+  return cb(v);
+}
+
+static int other_fn(int step) {
+  return step + 100;
+}
+
+static int helper(int depth) {
+  int total = depth * 10;
+  closure(step, int, (int x), (ref(total)), {
+    total += x;
+    return total;
+  });
+
+  int r1 = run_cb(step, 3);
+  if (depth > 0) {
+    if (helper(depth - 1) != 0) return 1;
+  }
+  int r2 = step(4);
+  if (r1 != depth * 10 + 3) return 2;
+  if (r2 != depth * 10 + 7) return 3;
+  {
+    closure(inner, int, (int y), (ref(total)), {
+      return total + y;
+    });
+    if (run_cb(inner, 1) != depth * 10 + 8) return 4;
+  }
+  int inner = 42;
+  if (other_fn(inner) != 142) return 5;
+  return 0;
+}
+
+int main(void) {
+  return helper(2);
+}
+)";
+
+  const auto transformed =
+      defer_tool::transform_source("callback_reentrant_closure_only.c", source, {"-I" RECAST_TEST_INCLUDE, "-std=c17"});
+  REQUIRE(transformed.find("__attribute__((cleanup(__recast_restore_step_0)))") != std::string::npos);
+  REQUIRE(transformed.find("defer(") == std::string::npos);
+  REQUIRE(transformed.find("static int other_fn(int step)") != std::string::npos);
+  REQUIRE(transformed.find("int inner = 42;") != std::string::npos);
+  REQUIRE(compile_and_run_c("callback_reentrant_closure_only", transformed) == 0);
+}
+
 TEST_CASE("closure() callback supports defer() inside body, direct calls, and reentrancy", "[closure][callback]") {
   const std::string source = R"(
 #include "recast/recast.h"

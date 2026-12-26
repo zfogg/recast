@@ -217,28 +217,53 @@ unsigned brace_depth_before(std::string_view source, std::size_t end) {
   return depth;
 }
 
-// Check whether `closure.name` is referenced anywhere after `closure.end` as a
-// value (i.e. NOT immediately followed by `(`) outside strings/comments/directives.
-bool is_used_as_function_pointer(std::string_view source, const Closure &closure,
-                                 const std::vector<Closure> &all_closures) {
+// Find the closing '}' of the lexical block enclosing `pos` (where `pos` is
+// immediately after a statement inside that block).
+std::size_t find_enclosing_block_end(std::string_view source, std::size_t pos) {
+  unsigned depth = 0;
   bool line_comment = false, block_comment = false, string = false;
   char quote = 0;
-  for (std::size_t i = 0; i < source.size();) {
+  for (std::size_t i = pos; i < source.size(); ++i) {
     const char c = source[i];
     const char next = i + 1 < source.size() ? source[i + 1] : 0;
+    if (line_comment) { if (c == '\n') line_comment = false; continue; }
+    if (block_comment) { if (c == '*' && next == '/') { block_comment = false; ++i; } continue; }
+    if (string) { if (c == '\\') ++i; else if (c == quote) string = false; continue; }
+    if (c == '/' && next == '/') { line_comment = true; ++i; continue; }
+    if (c == '/' && next == '*') { block_comment = true; ++i; continue; }
+    if (c == '"' || c == '\'') { string = true; quote = c; continue; }
+    if (c == '{') ++depth;
+    else if (c == '}') {
+      if (depth == 0) return i;
+      --depth;
+    }
+  }
+  return source.size();
+}
+
+// Check whether `closure.name` is referenced within its lexical scope
+// `[closure.end, scope_end)` as a value (i.e. NOT immediately followed by `(`)
+// outside strings/comments/directives.
+bool is_used_as_function_pointer(std::string_view source, const Closure &closure,
+                                 const std::vector<Closure> &all_closures) {
+  const std::size_t scope_end = find_enclosing_block_end(source, closure.end);
+  bool line_comment = false, block_comment = false, string = false;
+  char quote = 0;
+  for (std::size_t i = closure.end; i < scope_end;) {
+    const char c = source[i];
+    const char next = i + 1 < scope_end ? source[i + 1] : 0;
     if (line_comment) { if (c == '\n') line_comment = false; ++i; continue; }
     if (block_comment) { if (c == '*' && next == '/') { block_comment = false; i += 2; } else ++i; continue; }
-    if (string) { if (c == '\\' && i + 1 < source.size()) i += 2; else { if (c == quote) string = false; ++i; } continue; }
+    if (string) { if (c == '\\' && i + 1 < scope_end) i += 2; else { if (c == quote) string = false; ++i; } continue; }
     if (c == '/' && next == '/') { line_comment = true; i += 2; continue; }
     if (c == '/' && next == '*') { block_comment = true; i += 2; continue; }
     if (c == '"' || c == '\'') { string = true; quote = c; ++i; continue; }
     if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
       const auto begin = i++;
-      while (i < source.size() && (std::isalnum(static_cast<unsigned char>(source[i])) || source[i] == '_')) ++i;
-      if (begin < closure.end) continue;
+      while (i < scope_end && (std::isalnum(static_cast<unsigned char>(source[i])) || source[i] == '_')) ++i;
       if (source.substr(begin, i - begin) != closure.name) continue;
       if (in_directive(source, begin)) continue;
-      // Skip if inside another closure's declaration header
+      // Skip if inside another closure's declaration
       bool inside_decl = false;
       for (const auto &other : all_closures) {
         if (begin >= other.begin && begin < other.end) { inside_decl = true; break; }
@@ -252,8 +277,8 @@ bool is_used_as_function_pointer(std::string_view source, const Closure &closure
         continue;
       }
       std::size_t after = i;
-      while (after < source.size() && std::isspace(static_cast<unsigned char>(source[after]))) ++after;
-      if (after >= source.size() || source[after] != '(') {
+      while (after < scope_end && std::isspace(static_cast<unsigned char>(source[after]))) ++after;
+      if (after >= scope_end || source[after] != '(') {
         return true;
       }
       continue;
@@ -365,43 +390,51 @@ std::map<std::string, CXType> collect_visible_vars(CXTranslationUnit unit, CXCur
   return vars;
 }
 
-// Replace every identifier reference to `target` (both calls and value uses)
-// outside strings, comments, directives, and struct member accesses.
-std::string replace_identifier(std::string_view source, const std::string &target, const std::string &replacement) {
-  std::string out;
-  out.reserve(source.size());
+struct Edit {
+  std::size_t begin;
+  std::size_t end;
+  std::string text;
+};
+
+// Collect edits replacing identifier references to `closure.name` within its
+// lexical scope `[closure.end, scope_end)` outside strings, comments,
+// directives, struct member accesses, and other closure declarations.
+void collect_identifier_edits(std::string_view source, const Closure &closure,
+                              const std::vector<Closure> &all_closures, const std::string &replacement,
+                              std::vector<Edit> &edits) {
+  const std::size_t scope_end = find_enclosing_block_end(source, closure.end);
   bool line_comment = false, block_comment = false, string = false;
   char quote = 0;
-  for (std::size_t i = 0; i < source.size();) {
+  for (std::size_t i = closure.end; i < scope_end;) {
     const char c = source[i];
-    const char next = i + 1 < source.size() ? source[i + 1] : 0;
-    if (line_comment) { out += c; if (c == '\n') line_comment = false; ++i; continue; }
-    if (block_comment) { out += c; if (c == '*' && next == '/') { out += next; i += 2; block_comment = false; } else ++i; continue; }
-    if (string) { out += c; ++i; if (c == '\\' && i < source.size()) { out += source[i++]; continue; } if (c == quote) string = false; continue; }
-    if (c == '/' && next == '/') { out += "//"; i += 2; line_comment = true; continue; }
-    if (c == '/' && next == '*') { out += "/*"; i += 2; block_comment = true; continue; }
-    if (c == '"' || c == '\'') { out += c; ++i; string = true; quote = c; continue; }
+    const char next = i + 1 < scope_end ? source[i + 1] : 0;
+    if (line_comment) { if (c == '\n') line_comment = false; ++i; continue; }
+    if (block_comment) { if (c == '*' && next == '/') { block_comment = false; i += 2; } else ++i; continue; }
+    if (string) { if (c == '\\' && i + 1 < scope_end) i += 2; else { if (c == quote) string = false; ++i; } continue; }
+    if (c == '/' && next == '/') { line_comment = true; i += 2; continue; }
+    if (c == '/' && next == '*') { block_comment = true; i += 2; continue; }
+    if (c == '"' || c == '\'') { string = true; quote = c; ++i; continue; }
     if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
       const auto begin = i++;
-      while (i < source.size() && (std::isalnum(static_cast<unsigned char>(source[i])) || source[i] == '_')) ++i;
-      const auto ident = source.substr(begin, i - begin);
-      bool is_member = false;
+      while (i < scope_end && (std::isalnum(static_cast<unsigned char>(source[i])) || source[i] == '_')) ++i;
+      if (source.substr(begin, i - begin) != closure.name) continue;
+      if (in_directive(source, begin)) continue;
+      bool inside_decl = false;
+      for (const auto &other : all_closures) {
+        if (begin >= other.begin && begin < other.end) { inside_decl = true; break; }
+      }
+      if (inside_decl) continue;
       std::size_t prev = begin;
       while (prev > 0 && std::isspace(static_cast<unsigned char>(source[prev - 1]))) --prev;
       if ((prev > 0 && source[prev - 1] == '.') ||
           (prev >= 2 && source[prev - 2] == '-' && source[prev - 1] == '>')) {
-        is_member = true;
+        continue;
       }
-      if (!is_member && ident == target && !in_directive(source, begin)) {
-        out += replacement;
-      } else {
-        out.append(ident);
-      }
+      edits.push_back({begin, i, replacement});
       continue;
     }
-    out += source[i++];
+    ++i;
   }
-  return out;
 }
 
 } // namespace
@@ -467,17 +500,10 @@ std::string transform_closures(CXTranslationUnit unit, const std::string &path, 
     c.used_as_value = is_used_as_function_pointer(source, c, closures);
   }
 
-  struct Edit {
-    std::size_t begin;
-    std::size_t end;
-    std::string text;
-  };
   std::vector<Edit> edits;
 
   // 1. Lower closures used as function pointers (hoisted static function +
-  //    optional _Thread_local capture environment).
-  const bool has_defer_include = source.find("recast/defer.h") != std::string::npos ||
-                                 source.find("recast/recast.h") != std::string::npos;
+  //    optional _Thread_local capture environment with intrinsic cleanup).
   for (auto &c : closures) {
     if (!c.used_as_value) continue;
     if (!unit) {
@@ -504,6 +530,7 @@ std::string transform_closures(CXTranslationUnit unit, const std::string &path, 
       const std::string env_inst = "__recast_env_inst_" + c.name + "_" + std::to_string(c.id);
       const std::string tls_name = "__recast_tls_" + c.name + "_" + std::to_string(c.id);
       const std::string prev_name = "__recast_prev_" + c.name + "_" + std::to_string(c.id);
+      const std::string restore_name = "__recast_restore_" + c.name + "_" + std::to_string(c.id);
 
       hoisted = "typedef struct " + env_type + " {\n";
       std::string init_list;
@@ -522,23 +549,22 @@ std::string transform_closures(CXTranslationUnit unit, const std::string &path, 
       }
       hoisted += "} " + env_type + ";\n";
       hoisted += "static _Thread_local " + env_type + " *" + tls_name + ";\n";
+      hoisted += "static inline void " + restore_name + "(" + env_type + " *const *prev) {\n";
+      hoisted += "  " + tls_name + " = *prev;\n";
+      hoisted += "}\n";
       hoisted += "static " + c.result + " " + fn_name + "(" + param_list + ") {\n";
       hoisted += "  " + env_type + " *__recast_env = " + tls_name + ";\n";
       hoisted += "  (void)__recast_env;\n";
       hoisted += replace_captures(c.body, capture_map) + "\n}\n";
 
       local_setup = env_type + " " + env_inst + " = { " + init_list + " };\n";
-      if (has_defer_include) {
-        local_setup += env_type + " *" + prev_name + " = " + tls_name + ";\n";
-        local_setup += tls_name + " = &" + env_inst + ";\n";
-        local_setup += "defer(" + tls_name + " = " + prev_name + ")";
-      } else {
-        local_setup += tls_name + " = &" + env_inst;
-      }
+      local_setup += env_type + " *" + prev_name + " __attribute__((cleanup(" + restore_name + "))) = " + tls_name + ";\n";
+      local_setup += tls_name + " = &" + env_inst;
     }
 
     edits.push_back({func.begin, func.begin, hoisted});
     edits.push_back({c.begin, c.end, local_setup});
+    collect_identifier_edits(source, c, closures, fn_name, edits);
   }
 
   // 2. Lower direct-only closures at declaration sites.
@@ -566,14 +592,10 @@ std::string transform_closures(CXTranslationUnit unit, const std::string &path, 
     output.replace(e.begin, e.end - e.begin, e.text);
   }
 
-  // 3. Rewrite references to function-pointer closures (both calls and value uses),
-  //    and inline direct-only closure calls.
+  // 3. Inline direct-only closure calls (function-pointer closure references
+  //    were scoped and queued as edits in step 1).
   for (const auto &closure : closures) {
-    if (closure.used_as_value) {
-      const std::string fn_name = "__recast_fn_" + closure.name + "_" + std::to_string(closure.id);
-      output = replace_identifier(output, closure.name, fn_name);
-      continue;
-    }
+    if (closure.used_as_value) continue;
 
     std::map<std::string, std::string> names;
     for (const auto &capture : closure.captures) {
