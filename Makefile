@@ -1,15 +1,15 @@
-BUILD_DIR ?= build
-PREFIX ?= $(HOME)/.local
-CMAKE_FLAGS ?=
-.PHONY: build install format format-check test
-build:
-	cmake -S . -B $(BUILD_DIR) $(CMAKE_FLAGS)
-	cmake --build $(BUILD_DIR)
-install: build
-	cmake --install $(BUILD_DIR) --prefix $(PREFIX)
-test: build
-	ctest --test-dir $(BUILD_DIR) --output-on-failure
+CMAKE_UTILS_DEFAULT_BUILD_TYPE := Release
+CMAKE_UTILS_EXTRA_CONFIGURE_ARGS ?= $(CMAKE_FLAGS)
+include deps/cmake-utils/make/cmake.mk
+
+.PHONY: help format format-check
+
+help:
+	@echo 'Targets: all build configure reconfigure test install uninstall clean distclean rebuild format format-check help'
+	@echo 'Options: DEBUG=$(DEBUG) RELEASE=$(RELEASE) BUILD_TYPE=$(BUILD_TYPE) BUILD_DIR=$(BUILD_DIR) PREFIX=$(PREFIX) DESTDIR=$(DESTDIR) JOBS=$(JOBS) CMAKE_ARGS=...'
+
 format:
-	find cpp tests -type f \( -name '*.cpp' -o -name '*.h' \) -exec clang-format -i {} +
+	find include lib src tests -type f \( -name '*.cpp' -o -name '*.h' \) -exec clang-format -i {} +
+
 format-check:
-	find cpp tests -type f \( -name '*.cpp' -o -name '*.h' \) -exec clang-format --dry-run --Werror {} +
+	find include lib src tests -type f \( -name '*.cpp' -o -name '*.h' \) -exec clang-format --dry-run --Werror {} +

@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.25)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/cmake-utils/Toolchain.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/deps/cmake-utils/Toolchain.cmake")
+  cmake_utils_toolchain_pre_project()
+endif()
 project(recast VERSION 0.1.18 LANGUAGES CXX)
+if(COMMAND cmake_utils_toolchain_post_project)
+  cmake_utils_toolchain_post_project()
+endif()
 
 option(RECAST_STATIC_LIBCLANG "Link libclang and LLVM statically" OFF)
 option(RECAST_FULLY_STATIC_EXECUTABLE "Link the executable without shared libraries (musl Linux)" OFF)
@@ -11,11 +18,15 @@ include(CMakePackageConfigHelpers)
 include(FetchContent)
 include(cmake/LLVMDevelopment.cmake)
 
-FetchContent_Declare(recast_cmake_utils
-  GIT_REPOSITORY https://github.com/zfogg/cmake-utils.git
-  GIT_TAG 8b395af3979a49fa1ae86c68cf507d17515c115f)
-FetchContent_MakeAvailable(recast_cmake_utils)
-include("${recast_cmake_utils_SOURCE_DIR}/CxxApi.cmake")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/cmake-utils/CxxApi.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/deps/cmake-utils/CxxApi.cmake")
+else()
+  FetchContent_Declare(recast_cmake_utils
+    GIT_REPOSITORY https://github.com/zfogg/cmake-utils.git
+    GIT_TAG 21fbbab5ae83fb6002c3e57c768707192b5d75de)
+  FetchContent_MakeAvailable(recast_cmake_utils)
+  include("${recast_cmake_utils_SOURCE_DIR}/CxxApi.cmake")
+endif()
 
 recast_find_llvm_development()
 
