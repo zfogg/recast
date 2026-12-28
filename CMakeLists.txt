@@ -215,6 +215,7 @@ write_basic_package_version_file(
   COMPATIBILITY SameMajorVersion)
 install(FILES
   Recast.cmake
+  cmake/RecastHost.cmake
   "${CMAKE_CURRENT_BINARY_DIR}/recastConfig.cmake"
   "${CMAKE_CURRENT_BINARY_DIR}/recastConfigVersion.cmake"
   DESTINATION "${RECAST_CMAKE_INSTALL_DIR}")
