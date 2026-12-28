@@ -1,5 +1,13 @@
 CMAKE_UTILS_DEFAULT_BUILD_TYPE := Release
 CMAKE_UTILS_EXTRA_CONFIGURE_ARGS ?= $(CMAKE_FLAGS)
+ifeq ($(OS),Windows_NT)
+_WINDOWS_HOME := $(subst \,/,$(or $(strip $(USERPROFILE)),$(strip $(HOME))))
+ifeq ($(strip $(PREFIX)$(prefix)$(CMAKE_INSTALL_PREFIX)$(filter -DCMAKE_INSTALL_PREFIX=%,$(CMAKE_ARGS) $(CMAKE_EXTRA_FLAGS) $(EXTRA_CMAKE_ARGS))),)
+ifneq ($(_WINDOWS_HOME),)
+PREFIX := $(_WINDOWS_HOME)
+endif
+endif
+endif
 include deps/cmake-utils/make/cmake.mk
 
 .PHONY: help format format-check

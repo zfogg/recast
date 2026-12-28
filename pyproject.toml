@@ -1,6 +1,6 @@
 [project]
 name = "recast"
-version = "0.1.0"
+version = "0.2.0"
 description = "Clang-based C source transformation pipeline"
 readme = "python/README.md"
 license-files = ["LICENSE", "python/vendor/LICENSE-LLVM.txt"]

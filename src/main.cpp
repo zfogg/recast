@@ -345,6 +345,12 @@ int main(int argc, char **argv) {
     return 1;
   }
   llvm::InitLLVM initializer(argc, argv);
+#ifndef RECAST_VERSION
+#define RECAST_VERSION "0.2.0"
+#endif
+  llvm::cl::SetVersionPrinter([](llvm::raw_ostream &os) {
+    os << "recast " << RECAST_VERSION << '\n';
+  });
   llvm::cl::ParseCommandLineOptions(
       argc, argv,
       "defer source transformer\n"
